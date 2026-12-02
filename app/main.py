@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, validator
 
 from .planner import MAX_REQUESTS_PER_BATCH
-from .store import StoreError
+from .store import NotFoundStoreError, StoreError
 from . import store as store_module
 
 app = FastAPI(
@@ -16,8 +16,9 @@ app = FastAPI(
     description=(
         "录入物理页归属与可移动状态，对最多 6 台虚拟机的 2/4 页对齐连续区间申请"
         "做批量试算：优先满足最多申请，其次最少搬页；确认时做乐观并发冲突检测。"
+        "普通页申请返回分配号，支持按号归还（搬页后仍命中当前占用页，重试幂等）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
 )
 
 store = store_module.PageStore()
@@ -43,6 +44,10 @@ class AllocateIn(BaseModel):
 
 class FreeIn(BaseModel):
     pfn: int = Field(..., ge=0)
+
+
+class FreeByIdIn(BaseModel):
+    alloc_id: str = Field(..., min_length=1, description="普通页申请成功时返回的分配号")
 
 
 class VmRequestIn(BaseModel):
@@ -91,7 +96,7 @@ def get_state() -> dict:
     return store.state_view()
 
 
-@app.post("/pages/allocate", summary="普通页申请（试算期间照常可用）")
+@app.post("/pages/allocate", summary="普通页申请（成功返回分配号 alloc_id，试算期间照常可用）")
 def allocate_page(payload: AllocateIn) -> dict:
     try:
         return store.allocate(payload.owner, payload.pfn, payload.movable)
@@ -99,12 +104,34 @@ def allocate_page(payload: AllocateIn) -> dict:
         raise HTTPException(status_code=409, detail=str(exc))
 
 
-@app.post("/pages/free", summary="普通页释放（试算期间照常可用）")
+@app.post("/pages/free", summary="普通页按页号释放（原端点保留；经它释放也算该分配已归还）")
 def free_page(payload: FreeIn) -> dict:
     try:
         return store.free(payload.pfn)
     except StoreError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post(
+    "/pages/free_by_id",
+    summary="按分配号归还：释放该分配当前占用的页（搬过多次也能命中），同号重试幂等",
+)
+def free_page_by_id(payload: FreeByIdIn) -> dict:
+    try:
+        return store.free_by_id(payload.alloc_id)
+    except NotFoundStoreError as exc:
+        # 分配号不存在/已随重置失效属于客户端引用了未知资源
+        raise HTTPException(status_code=404, detail=str(exc))
+    except StoreError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/allocations/{alloc_id}", summary="查询一笔普通页分配的当前占用页与归还状态")
+def get_allocation(alloc_id: str) -> dict:
+    try:
+        return store.get_allocation(alloc_id)
+    except NotFoundStoreError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/plans", summary="批量预留试算（返回获选区间、搬页清单、未满足申请）")

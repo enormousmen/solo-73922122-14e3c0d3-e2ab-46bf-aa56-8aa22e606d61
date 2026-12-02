@@ -1,11 +1,11 @@
-"""线程安全的内存存储：物理页台账、版本号与试算计划生命周期。"""
+"""线程安全的内存存储：物理页台账、版本号、普通页分配号与试算计划生命周期。"""
 
 from __future__ import annotations
 
 import threading
 import uuid
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 from .planner import Move, PageRequest, PageState, PlanResult, plan_batch
 
@@ -20,12 +20,18 @@ class StoreError(Exception):
     """业务校验失败（API 层映射为 4xx）。"""
 
 
+class NotFoundStoreError(StoreError):
+    """引用了不存在或已失效的资源（API 层映射为 404）。"""
+
+
 @dataclass
 class Page:
     pfn: int
     owner: Optional[str] = None
     movable: bool = True
     reserved: bool = False
+    # 占用该页的普通页分配号；空闲页、台账预置页、预留页均为 None
+    alloc_id: Optional[str] = None
 
     def snapshot(self) -> dict:
         return {
@@ -33,7 +39,18 @@ class Page:
             "owner": self.owner,
             "movable": self.movable,
             "reserved": self.reserved,
+            "alloc_id": self.alloc_id,
         }
+
+
+@dataclass
+class Allocation:
+    """一笔普通页分配：分配号始终指向它当前占用的页（搬页后自动跟随）。"""
+
+    alloc_id: str
+    owner: str
+    pfn: int                  # 当前占用的物理页；归还后置为 None
+    returned: bool = False
 
 
 @dataclass
@@ -52,6 +69,7 @@ class PageStore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._pages: Dict[int, Page] = {}
+        self._allocations: Dict[str, Allocation] = {}
         self._version: int = 0
         self._plans: Dict[str, PlanRecord] = {}
         self._pending_id: Optional[str] = None
@@ -67,6 +85,14 @@ class PageStore:
 
     def _snapshot_touched(self, pfns: List[int]) -> Dict[int, dict]:
         return {p: self._get(p).snapshot() for p in pfns}
+
+    def _allocation_view(self, alloc: Allocation) -> dict:
+        return {
+            "alloc_id": alloc.alloc_id,
+            "owner": alloc.owner,
+            "pfn": alloc.pfn,
+            "returned": alloc.returned,
+        }
 
     def _plan_view(self, record: PlanRecord) -> dict:
         r = record.result
@@ -106,10 +132,12 @@ class PageStore:
                     owner=p.get("owner"),
                     movable=bool(p.get("movable", True)),
                     reserved=bool(p.get("reserved", False)),
+                    alloc_id=None,
                 )
                 for p in pages
             }
-            # 旧计划全部失效
+            # 重置后旧分配号全部失效，旧计划全部失效
+            self._allocations = {}
             for old in self._plans.values():
                 if old.status == PLAN_PENDING:
                     old.status = PLAN_SUPERSEDED
@@ -123,32 +151,92 @@ class PageStore:
             return {
                 "state_version": self._version,
                 "pages": [self._pages[p].snapshot() for p in sorted(self._pages)],
+                "allocations": [
+                    self._allocation_view(self._allocations[i])
+                    for i in sorted(self._allocations)
+                ],
                 "pending_plan_id": self._pending_id,
             }
 
     # ---------- 普通页申请 / 释放（试算期间照常工作） ----------
     def allocate(self, owner: str, pfn: int, movable: bool = True) -> dict:
+        """普通页申请：成功即返回分配号，之后可凭号归还。"""
         with self._lock:
             page = self._get(pfn)
             if page.reserved:
                 raise StoreError(f"页 {pfn} 已被大页预留，不能普通申请")
             if page.owner is not None:
                 raise StoreError(f"页 {pfn} 已被 {page.owner} 占用")
+            alloc_id = uuid.uuid4().hex[:12]
             page.owner = owner
             page.movable = movable
+            page.alloc_id = alloc_id
+            self._allocations[alloc_id] = Allocation(
+                alloc_id=alloc_id, owner=owner, pfn=pfn
+            )
             self._bump()
             return page.snapshot()
 
     def free(self, pfn: int) -> dict:
+        """按页号释放：若该页来自普通申请，对应分配号一并标记为已归还。"""
         with self._lock:
             page = self._get(pfn)
             if page.reserved:
                 raise StoreError(f"页 {pfn} 是预留页，不能普通释放")
             if page.owner is None:
                 raise StoreError(f"页 {pfn} 本来就是空闲页")
+            alloc_id = page.alloc_id
+            if alloc_id is not None:
+                self._allocations[alloc_id].returned = True
+                self._allocations[alloc_id].pfn = None
             page.owner = None
+            page.alloc_id = None
             self._bump()
             return page.snapshot()
+
+    def free_by_id(self, alloc_id: str) -> dict:
+        """按分配号归还：释放该分配当前占用的页（即使中间搬过多次）。
+
+        幂等：同号重复归还仍返回成功；若原页号已被重新分配，不会触碰新占用。
+        """
+        with self._lock:
+            alloc = self._allocations.get(alloc_id)
+            if alloc is None:
+                raise NotFoundStoreError(
+                    f"分配号 {alloc_id} 不存在或已随台账重置失效"
+                )
+            if alloc.returned:
+                # 幂等重试：不改动任何页（含已被重新分配的新占用），不推进版本号
+                return {
+                    "status": "already_returned",
+                    "allocation": self._allocation_view(alloc),
+                    "page": None,
+                }
+            page = self._get(alloc.pfn)
+            # 不变量：活动分配记录的 pfn 必然指向仍由它占用的页
+            if page.alloc_id != alloc_id or page.owner != alloc.owner:
+                raise StoreError(
+                    f"分配号 {alloc_id} 与页 {alloc.pfn} 的当前占用不一致"
+                )
+            page.owner = None
+            page.alloc_id = None
+            alloc.returned = True
+            alloc.pfn = None
+            self._bump()
+            return {
+                "status": "freed",
+                "allocation": self._allocation_view(alloc),
+                "page": page.snapshot(),
+            }
+
+    def get_allocation(self, alloc_id: str) -> dict:
+        with self._lock:
+            alloc = self._allocations.get(alloc_id)
+            if alloc is None:
+                raise NotFoundStoreError(
+                    f"分配号 {alloc_id} 不存在或已随台账重置失效"
+                )
+            return self._allocation_view(alloc)
 
     # ---------- 批量试算 ----------
     def create_plan(self, requests: List[dict], move_budget: int) -> dict:
@@ -178,6 +266,7 @@ class PageStore:
                 status=PLAN_PENDING,
                 result=result,
                 version=self._version,
+                # 快照包含 alloc_id：页号/页主相同但换了一笔分配，也算页已变动
                 page_snapshots=self._snapshot_touched(result.touch_pfns),
                 move_budget=move_budget,
                 requests=list(requests),
@@ -218,7 +307,8 @@ class PageStore:
             if record.status != PLAN_PENDING:
                 raise StoreError(f"计划当前状态为 {record.status}，不能确认")
 
-            # 冲突检测：计划依赖的任何一页属性发生变化即整批退回
+            # 冲突检测：计划依赖的任何一页属性（含 alloc_id）发生变化即整批退回。
+            # 因此即使页号与页主相同，只要换成了另一笔分配，确认同样整批退回。
             conflicts = []
             for pfn, snap in record.page_snapshots.items():
                 current = self._get(pfn)
@@ -243,14 +333,19 @@ class PageStore:
                 return self._plan_view(record)
 
             result = record.result
-            # 1) 搬页：先落目的地（目的地保证在获选区间之外且空闲）
+            # 1) 搬页：先落目的地（目的地保证在获选区间之外且空闲）。
+            # 分配号跟随页一起搬到目的地，保证按号归还始终命中当前占用页。
             for move in result.moves:
                 src = self._get(move.pfn)
                 dst = self._get(move.destination)
                 dst.owner = move.owner
                 dst.movable = src.movable
                 dst.reserved = False
+                dst.alloc_id = src.alloc_id
+                if src.alloc_id is not None:
+                    self._allocations[src.alloc_id].pfn = move.destination
                 src.owner = None
+                src.alloc_id = None
             # 2) 预留：获选区间整体预留，归属对应虚拟机，预留页不可再搬
             for vm_id, start, size in result.satisfied:
                 for pfn in range(start, start + size):
@@ -258,6 +353,7 @@ class PageStore:
                     page.owner = vm_id
                     page.reserved = True
                     page.movable = False
+                    page.alloc_id = None
 
             record.status = PLAN_CONFIRMED
             self._pending_id = None
